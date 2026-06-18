@@ -1,0 +1,324 @@
+import datetime
+import subprocess
+# TODO 1:
+#Import BigQuery DataFrames Python library
+import bigframes.pandas as bpd
+import matplotlib.pyplot as plt
+
+# =====================================================================
+# 1. Environment Initialization
+# =====================================================================
+# =====================================================================
+# 1. Environment Initialization
+# =====================================================================
+try:
+    bpd.close_session()
+except Exception:
+    pass
+
+# Update "YOUR_PROJECT_ID" to your actual active project ID below:
+bpd.options.bigquery.project = "qwiklabs-gcp-04-28431b55f1e3"
+bpd.options.bigquery.location = "US"
+
+print("Session initialized in US region for project: qwiklabs-gcp-04-28431b55f1e3\n")
+
+# =====================================================================
+# 2. Load Raw Tables
+# =====================================================================
+users_df = bpd.read_gbq("bigquery-public-data.thelook_ecommerce.users")
+orders_df = bpd.read_gbq("bigquery-public-data.thelook_ecommerce.orders")
+order_items_df = bpd.read_gbq("bigquery-public-data.thelook_ecommerce.order_items")
+products_df = bpd.read_gbq("bigquery-public-data.thelook_ecommerce.products")
+inventory_items_df = bpd.read_gbq("bigquery-public-data.thelook_ecommerce.inventory_items")
+events_df = bpd.read_gbq("bigquery-public-data.thelook_ecommerce.events")
+
+print("✅ Base tables successfully loaded from BigQuery public data.\n")
+
+# =====================================================================
+# 3. Target Label Calculation & Validation (Recency)
+# =====================================================================
+print("--- Step 1: Calculating Target Label (is_churned) ---")
+
+max_date = orders_df['created_at'].max()
+
+user_orders = orders_df.groupby('user_id').agg(
+    total_orders=bpd.NamedAgg(column='order_id', aggfunc='nunique'),
+    last_order_date=bpd.NamedAgg(column='created_at', aggfunc='max')
+).reset_index()
+
+# ============================================================
+# TODO 2:
+# Create churn labels in the `user_orders` DataFrame.
+#
+# Requirements:
+# - Create `days_since_last_order` by calculating inactivity days 
+#   relative to `max_date`.
+# - Create `is_churned` (binary flag, 1/0) for customers inactive for 
+#   more than 60 days, cast as `Int64`.
+# ============================================================
+
+
+
+# YOUR CODE HERE
+# Calculate days since last order relative to max_date
+user_orders['days_since_last_order'] = (max_date - user_orders['last_order_date']).dt.days
+
+# Create is_churned binary flag (1 if > 60 days, else 0)
+user_orders['is_churned'] = (user_orders['days_since_last_order'] > 60).astype('Int64')
+
+# Optional visualization
+try:
+    print("Rendering inactivity distribution chart...")
+
+    recency_pd = user_orders['days_since_last_order'].to_pandas()
+
+    plt.figure(figsize=(8, 4))
+    plt.hist(recency_pd.dropna(), bins=50)
+
+    plt.axvline(
+        x=60,
+        linestyle='--',
+        linewidth=2,
+        label='Churn Threshold (60 Days)'
+    )
+
+    plt.title('EDA: Customer Inactivity Distribution')
+    plt.xlabel('Days Since Last Order')
+    plt.ylabel('Number of Customers')
+    plt.legend()
+    plt.show()
+
+except Exception as e:
+    print(f"Skipping plot display: {e}")
+
+print("\nSample of computed Target Label:")
+print(
+    user_orders[
+        [
+            'user_id',
+            'total_orders',
+            'days_since_last_order',
+            'is_churned'
+        ]
+    ].head().to_pandas()
+)
+
+print("\n" + "="*50 + "\n")
+
+# =====================================================================
+# 4. Feature Engineering: Web Behavior
+# =====================================================================
+print("--- Step 2: Extracting Web Behavior ---")
+
+events_df['is_cart'] = (
+    events_df['event_type'] == 'cart'
+).astype('Int64')
+
+user_web_behavior = events_df.groupby('user_id').agg(
+    total_web_sessions=bpd.NamedAgg(
+        column='session_id',
+        aggfunc='nunique'
+    ),
+    cart_additions=bpd.NamedAgg(
+        column='is_cart',
+        aggfunc='sum'
+    )
+).reset_index()
+
+print("Sample of Web Behavior Features:")
+print(user_web_behavior.head().to_pandas())
+
+print("\n" + "="*50 + "\n")
+
+# =====================================================================
+# 5. Feature Engineering: Financial Friction
+# =====================================================================
+print("--- Step 3: Quantifying Financial Friction ---")
+
+items_enriched = order_items_df.merge(
+    inventory_items_df[['id', 'cost']],
+    left_on='inventory_item_id',
+    right_on='id',
+    how='inner'
+).merge(
+    products_df[['id', 'category']],
+    left_on='product_id',
+    right_on='id',
+    how='inner'
+)
+
+items_enriched['profit'] = (
+    items_enriched['sale_price']
+    - items_enriched['cost']
+)
+
+user_finance = items_enriched.groupby('user_id').agg(
+    total_profit_margin=bpd.NamedAgg(
+        column='profit',
+        aggfunc='sum'
+    ),
+    distinct_categories_bought=bpd.NamedAgg(
+        column='category',
+        aggfunc='nunique'
+    )
+).reset_index()
+
+print("Sample of Financial Features:")
+print(user_finance.head().to_pandas())
+
+print("\n" + "="*50 + "\n")
+
+# =====================================================================
+# 6. Feature Engineering: Logistical Friction
+# =====================================================================
+print("--- Step 4: Quantifying Logistical Friction (Returns) ---")
+
+order_items_df['is_returned'] = (
+    order_items_df['status'] == 'Returned'
+).astype('Int64')
+
+return_metrics = order_items_df.groupby('user_id').agg(
+    total_items=bpd.NamedAgg(
+        column='id',
+        aggfunc='count'
+    ),
+    returned_count=bpd.NamedAgg(
+        column='is_returned',
+        aggfunc='sum'
+    )
+).reset_index()
+
+# ============================================================
+# TODO 3:
+# Calculate the return rate feature for each customer.
+#
+# Requirements:
+# - Add a new column named `return_rate` to the `return_metrics` DataFrame.
+# - The return rate is computed as the number of returned items (`returned_count`)
+#   divided by the total number of items ordered (`total_items`).
+# ============================================================
+
+
+
+# YOUR CODE HERE
+
+return_metrics['return_rate'] = return_metrics['returned_count'] / return_metrics['total_items']
+
+print("Sample of Logistical Features:")
+print(
+    return_metrics[
+        ['user_id', 'return_rate']
+    ].head().to_pandas()
+)
+
+print("\n" + "="*50 + "\n")
+
+# =====================================================================
+# 7. Compile, Clean Target Leak, & Materialize Master Dataset
+# =====================================================================
+print("--- Step 5: Compiling & Cleaning Final Master Dataset ---")
+
+user_demographics = users_df[
+    ['id', 'age', 'country', 'traffic_source']
+].rename(columns={'id': 'user_id'})
+
+master_ml_df = user_demographics \
+    .merge(
+        user_orders[
+            [
+                'user_id',
+                'total_orders',
+                'days_since_last_order',
+                'is_churned'
+            ]
+        ],
+        on='user_id',
+        how='inner'
+    ) \
+    .merge(
+        user_web_behavior,
+        on='user_id',
+        how='left'
+    ) \
+    .merge(
+        user_finance,
+        on='user_id',
+        how='left'
+    ) \
+    .merge(
+        return_metrics[
+            ['user_id', 'return_rate']
+        ],
+        on='user_id',
+        how='left'
+    )
+
+master_ml_df = master_ml_df.fillna({
+    'total_web_sessions': 0,
+    'cart_additions': 0,
+    'total_profit_margin': 0.0,
+    'return_rate': 0.0
+})
+
+# ============================================================
+# TODO 4:
+# Prepare the dataset for production ML usage
+#
+# Requirements:
+# - Target Leakage: Identify and remove columns causing leakage.
+#
+# - Cast Types:
+#    - `user_id` as STRING
+#    - `total_web_sessions` and `cart_additions` as Int64
+#
+# - Timestamp: Create `feature_timestamp` with current UTC timestamp.
+# ============================================================
+
+
+# TODO 4: YOUR CODE HERE
+# 1. Remove Target Leakage: 'days_since_last_order' and 'total_orders' 
+# are used to define churn, so they should be removed before training.
+master_ml_df = master_ml_df.drop(columns=['days_since_last_order', 'total_orders'])
+
+# 2. Cast Types
+master_ml_df['user_id'] = master_ml_df['user_id'].astype("string")
+master_ml_df['total_web_sessions'] = master_ml_df['total_web_sessions'].astype("Int64")
+master_ml_df['cart_additions'] = master_ml_df['cart_additions'].astype("Int64")
+
+# 3. Create feature_timestamp with current UTC time
+master_ml_df['feature_timestamp'] = datetime.datetime.now(datetime.timezone.utc)
+
+
+
+
+print("Sample of the cleaned Target-Leak-Free Master Dataset:")
+print(master_ml_df.head().to_pandas())
+
+# =====================================================================
+# 8. Materialize into BigQuery
+# =====================================================================
+
+# Replace "PROJECT_ID" with your active project ID "qwiklabs-gcp-04-28431b55f1e3"
+destination_table = (
+    "qwiklabs-gcp-04-28431b55f1e3.ml_features_db.user_churn_master"
+)
+
+print(
+    f"\nWriting clean dataset to BigQuery: "
+    f"{destination_table}..."
+)
+
+# ============================================================
+# TODO 5:
+# Write the final dataframe to BigQuery
+# ============================================================
+
+
+# TODO 5: YOUR CODE HERE
+# Write the final dataframe to the specified BigQuery table
+master_ml_df.to_gbq(destination_table, if_exists="replace")
+
+print(
+    "\n🎉 Task 1 Complete! "
+    "Clean master dataset successfully materialized."
+)
